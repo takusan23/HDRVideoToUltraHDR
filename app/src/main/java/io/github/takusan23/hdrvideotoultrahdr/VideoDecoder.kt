@@ -1,0 +1,289 @@
+package io.github.takusan23.hdrvideotoultrahdr
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.view.Surface
+import kotlinx.coroutines.yield
+
+/** MediaCodec を使って動画をデコードする */
+class VideoDecoder {
+
+    private var decodeMediaCodec: MediaCodec? = null
+    private var mediaExtractor: MediaExtractor? = null
+
+    /** 最後の[seekTo]で取得したフレームの位置 */
+    private var latestDecodePositionMs = 0L
+
+    /** 前回のシーク位置 */
+    private var prevSeekToMs = -1L
+
+    /**
+     * デコードの準備をする
+     *
+     * @param context [Context]
+     * @param uri PhotoPicker 等で選んだやつ
+     * @param outputSurface デコードした映像の出力先
+     */
+    fun prepare(context: Context, uri: Uri, outputSurface: Surface) {
+        val mediaExtractor = MediaExtractor().apply {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use {
+                setDataSource(it.fileDescriptor)
+            }
+        }
+        this.mediaExtractor = mediaExtractor
+
+        // 動画トラックを探す
+        val (trackIndex, mediaFormat) = (0 until mediaExtractor.trackCount)
+            .map { mediaExtractor.getTrackFormat(it) }
+            .withIndex()
+            .first { it.value.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+        mediaExtractor.selectTrack(trackIndex)
+
+        // MediaCodec を作る
+        val codecName = mediaFormat.getString(MediaFormat.KEY_MIME)!!
+        decodeMediaCodec = MediaCodec.createDecoderByType(codecName).apply {
+            configure(mediaFormat, outputSurface, null, 0)
+        }
+        decodeMediaCodec?.start()
+    }
+
+    /**
+     * シークする。
+     * これを連続で呼び出しフレームを連続で取り出し再生させる。
+     *
+     * @param seekToMs 動画フレームの時間
+     * @return [SeekResult]
+     */
+    suspend fun seekTo(seekToMs: Long): SeekResult {
+        val isSuccessDecodeFrame = when {
+            // 現在の再生位置よりも戻る方向に（巻き戻し）した場合
+            seekToMs < prevSeekToMs -> {
+                latestDecodePositionMs = prevSeekTo(seekToMs)
+                SeekResult(
+                    isSuccessful = true,
+                    isNewFrame = true
+                )
+            }
+
+            // シーク不要
+            // 例えば 30fps なら 33ms 毎なら新しい Bitmap を返す必要があるが、 16ms 毎に要求されたら Bitmap 変化しないので
+            // つまり映像のフレームレートよりも高頻度で Bitmap が要求されたら、前回取得した Bitmap がそのまま使い回せる
+            seekToMs < latestDecodePositionMs -> {
+                // do nothing
+                SeekResult(
+                    isSuccessful = true,
+                    isNewFrame = false
+                )
+            }
+
+            else -> {
+                // 巻き戻しでも無く、フレームを取り出す必要がある
+                val framePositionMsOrNull = nextSeekTo(seekToMs)
+                if (framePositionMsOrNull != null) {
+                    latestDecodePositionMs = framePositionMsOrNull
+                }
+                SeekResult(
+                    isSuccessful = framePositionMsOrNull != null,
+                    isNewFrame = true
+                )
+            }
+        }
+        prevSeekToMs = seekToMs
+        return isSuccessDecodeFrame
+    }
+
+    /** 破棄する */
+    fun destroy() {
+        decodeMediaCodec?.stop()
+        decodeMediaCodec?.release()
+        mediaExtractor?.release()
+    }
+
+    /**
+     * 前回の時間よりも次のフレームを取り出す。
+     * シークするとキーフレームまで戻ってしまうので、極力シークを避けるようにしています。
+     *
+     * @param seekToMs 欲しいフレームの時間
+     * @return 次のフレームがない場合は null。そうじゃない場合は動画フレームの時間
+     */
+    private suspend fun nextSeekTo(seekToMs: Long): Long? {
+        val decodeMediaCodec = decodeMediaCodec!!
+        val mediaExtractor = mediaExtractor!!
+
+        // advance() で false を返したことがある場合、もうデータがない。getSampleTime も -1 になる。
+        if (mediaExtractor.sampleTime == -1L) {
+            return null
+        }
+
+        var isRunning = true
+        val bufferInfo = MediaCodec.BufferInfo()
+        var returnValue: Long? = null
+        while (isRunning) {
+
+            // キャンセル時
+            yield()
+
+            // コンテナフォーマットからサンプルを取り出し、デコーダーに渡す
+            // シークしないことで、連続してフレームを取得する場合にキーフレームまで戻る必要がなくなり、早くなる
+            val inputBufferIndex = decodeMediaCodec.dequeueInputBuffer(TIMEOUT_US)
+            if (0 <= inputBufferIndex) {
+                // デコーダーへ流す
+                val inputBuffer = decodeMediaCodec.getInputBuffer(inputBufferIndex)!!
+                val size = mediaExtractor.readSampleData(inputBuffer, 0)
+                decodeMediaCodec.queueInputBuffer(inputBufferIndex, 0, size, mediaExtractor.sampleTime, 0)
+            }
+
+            // デコーダーから映像を受け取る部分
+            var isDecoderOutputAvailable = true
+            while (isDecoderOutputAvailable) {
+
+                // キャンセル時
+                yield()
+
+                // デコード結果が来ているか
+                val outputBufferIndex = decodeMediaCodec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+                when {
+                    outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        // リトライが必要
+                        isDecoderOutputAvailable = false
+                    }
+
+                    0 <= outputBufferIndex -> {
+                        // ImageReader ( Surface ) に描画する
+                        val doRender = bufferInfo.size != 0
+                        decodeMediaCodec.releaseOutputBuffer(outputBufferIndex, doRender)
+                        if (doRender) {
+                            // 欲しいフレームの時間に到達した場合、ループを抜ける
+                            val presentationTimeMs = bufferInfo.presentationTimeUs / 1000
+                            if (seekToMs <= presentationTimeMs) {
+                                isRunning = false
+                                isDecoderOutputAvailable = false
+                                returnValue = presentationTimeMs
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 次に進める。デコーダーにデータを入れた事を確認してから。
+            // advance() が false の場合はもうデータがないので、break
+            if (0 <= inputBufferIndex) {
+                val isEndOfFile = !mediaExtractor.advance()
+                if (isEndOfFile) {
+                    // return で false（フレームが取得できない旨）を返す
+                    returnValue = null
+                    break
+                }
+            }
+
+            // 同様に
+            if (0 <= inputBufferIndex) {
+                // 欲しいフレームが前回の呼び出しと連続していないときの処理。
+                // Android 10 以前はここでシークの判断をします。Android 11 以降は MediaParserKeyFrameTimeDetector でシークの判断をします。
+                // 例えば、前回の取得位置よりもさらに数秒以上先にシークした場合、指定位置になるまで待ってたら遅くなるので、数秒先にあるキーフレームまでシークする
+                // で、このシークが必要かどうかの判定がこれ。数秒先をリクエストした結果、欲しいフレームが来るよりも先にキーフレームが来てしまった
+                // この場合は一気にシーク位置に一番近いキーフレームまで進める
+                // ただし、キーフレームが来ているサンプルの時間を比べて、欲しいフレームの位置の方が大きくなっていることを確認してから。
+                // デコーダーの時間 presentationTimeUs と、MediaExtractor の sampleTime は同じじゃない？らしく、sampleTime の方がデコーダーの時間より早くなるので注意
+                val isKeyFrame = mediaExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                val currentSampleTimeMs = mediaExtractor.sampleTime / 1000
+                if (isKeyFrame && currentSampleTimeMs < seekToMs) {
+                    mediaExtractor.seekTo(seekToMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    decodeMediaCodec.flush()
+                }
+            }
+        }
+
+        return returnValue
+    }
+
+    /**
+     * 前回の時間よりも前のフレームを取り出す。
+     * キーフレームまで戻るため[nextSeekTo]より時間がかかります。
+     *
+     * @param seekToMs 欲しいフレームの時間
+     * @return フレームの時間
+     */
+    private suspend fun prevSeekTo(seekToMs: Long): Long {
+        val decodeMediaCodec = decodeMediaCodec!!
+        val mediaExtractor = mediaExtractor!!
+
+        // シークする。SEEK_TO_PREVIOUS_SYNC なので、シーク位置にキーフレームがない場合はキーフレームがある場所まで戻る
+        // エンコードサれたデータを順番通りに送るわけではない（隣接したデータじゃない）ので flush する
+        mediaExtractor.seekTo(seekToMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        decodeMediaCodec.flush()
+
+        // デコーダーに渡す
+        var isRunning = true
+        val bufferInfo = MediaCodec.BufferInfo()
+        var returnValue = 0L
+        while (isRunning) {
+            // キャンセル時
+            yield()
+
+            // コンテナフォーマットからサンプルを取り出し、デコーダーに渡す
+            // while で繰り返しているのは、シーク位置がキーフレームのため戻った場合に、狙った時間のフレームが表示されるまで繰り返しデコーダーに渡すため
+            val inputBufferIndex = decodeMediaCodec.dequeueInputBuffer(TIMEOUT_US)
+            if (0 <= inputBufferIndex) {
+                val inputBuffer = decodeMediaCodec.getInputBuffer(inputBufferIndex)!!
+                // デコーダーへ流す
+                val size = mediaExtractor.readSampleData(inputBuffer, 0)
+                decodeMediaCodec.queueInputBuffer(inputBufferIndex, 0, size, mediaExtractor.sampleTime, 0)
+                // 狙ったフレームになるまでデータを進める
+                mediaExtractor.advance()
+            }
+
+            // デコーダーから映像を受け取る部分
+            var isDecoderOutputAvailable = true
+            while (isDecoderOutputAvailable) {
+                // デコード結果が来ているか
+                val outputBufferIndex = decodeMediaCodec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+                when {
+                    outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        // リトライが必要
+                        isDecoderOutputAvailable = false
+                    }
+
+                    0 <= outputBufferIndex -> {
+                        // Surface へ描画
+                        val doRender = bufferInfo.size != 0
+                        decodeMediaCodec.releaseOutputBuffer(outputBufferIndex, doRender)
+                        // 欲しいフレームの時間に到達した場合、ループを抜ける
+                        val presentationTimeMs = bufferInfo.presentationTimeUs / 1000
+                        if (doRender) {
+                            if (seekToMs <= presentationTimeMs) {
+                                isRunning = false
+                                isDecoderOutputAvailable = false
+                                returnValue = presentationTimeMs
+                            }
+                        }
+                    }
+                }
+            }
+
+            // もうない場合
+            if (mediaExtractor.sampleTime == -1L) break
+        }
+
+        return returnValue
+    }
+
+    /**
+     * [seekTo]の結果
+     *
+     * @param isSuccessful フレームが取得できた場合は true。もう無い場合などは false。
+     * @param isNewFrame フレームが更新された場合は true。つまり動画の fps よりも早くフレームを取り出した場合、前回のフレームが使われることがあるため、その場合は false。
+     */
+    data class SeekResult(
+        val isSuccessful: Boolean,
+        val isNewFrame: Boolean
+    )
+
+    companion object {
+        /** MediaCodec タイムアウト */
+        private const val TIMEOUT_US = 0L
+    }
+}
